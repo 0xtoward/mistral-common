@@ -2,9 +2,8 @@ import base64
 import json
 import logging
 from functools import cached_property
-from itertools import groupby
 from pathlib import Path
-from typing import TypedDict, TypeGuard
+from typing import NoReturn, TypedDict, TypeGuard, assert_never
 
 import numpy as np
 import tiktoken
@@ -96,6 +95,28 @@ class ModelData(TypedDict):
     type: str
     image: ImageConfig
     audio: AudioConfig
+
+
+def _raise_special_token_error(group_tokens: list[int]) -> NoReturn:
+    r"""Raise a ValueError explaining how to handle special tokens during decoding.
+
+    Args:
+        group_tokens: Contiguous special token IDs encountered while decoding.
+
+    Raises:
+        ValueError: Always.
+    """
+    raise ValueError(
+        f"Decoding `tokens` that contain special tokens ({group_tokens}) is not allowed. \n"
+        "Either make sure `tokens` do not include any special tokens or, "
+        "if you want to decode `tokens` that includes special tokens, "
+        "pass `special_token_policy=SpecialTokenPolicy.IGNORE` or `SpecialTokenPolicy.KEEP` "
+        "to `decode`: \n"
+        "```\nfrom mistral_common.tokens.tokenizers.base import SpecialTokenPolicy"
+        "\n\ntokenizer.decode(tokens, special_token_policy=SpecialTokenPolicy.IGNORE)"
+        "  # or SpecialTokenPolicy.KEEP"
+        "\n```"
+    )
 
 
 class Tekkenizer(Tokenizer):
@@ -505,49 +526,108 @@ class Tekkenizer(Tokenizer):
             tokens.append(self.eos_id)
         return tokens
 
+    def _decode_special_tokens(self, group_tokens: list[int], special_token_policy: SpecialTokenPolicy) -> list[str]:
+        r"""Validate and decode a contiguous run of special token IDs.
+
+        Args:
+            group_tokens: Non-empty run of token IDs below `num_special_tokens`.
+            special_token_policy: Policy governing special tokens.
+
+        Returns:
+            Decoded special token strings for `KEEP`, or an empty list for `IGNORE`.
+
+        Raises:
+            ValueError: If any token ID is negative or `special_token_policy` is `RAISE`.
+        """
+        min_token = min(group_tokens)
+        if min_token < 0:
+            raise ValueError(f"Token ID must be in [0, {self._vocab_size}), got {min_token}")
+        if special_token_policy is SpecialTokenPolicy.RAISE:
+            _raise_special_token_error(group_tokens=group_tokens)
+        elif special_token_policy is SpecialTokenPolicy.KEEP:
+            return [self._all_special_tokens[t]["token_str"] for t in group_tokens]
+        elif special_token_policy is SpecialTokenPolicy.IGNORE:
+            return []
+        else:
+            assert_never(special_token_policy)
+
+    def _decode_regular_tokens(self, tokens: list[int]) -> str:
+        r"""Decode a contiguous run of regular (non-special) token IDs.
+
+        Args:
+            tokens: Token IDs at or above `num_special_tokens`.
+
+        Returns:
+            The decoded UTF-8 string.
+
+        Raises:
+            ValueError: If any token ID is at or above `n_words`.
+        """
+        n_special = self._num_special_tokens
+        regular_tokens = [t - n_special for t in tokens]
+        try:
+            return self._model.decode(tokens=regular_tokens)
+        except (KeyError, OverflowError) as e:
+            bad_token = next(
+                (t for t in tokens if t >= self._vocab_size),
+                None,
+            )
+            if bad_token is None:
+                raise
+            raise ValueError(f"Token ID must be in [0, {self._vocab_size}), got {bad_token}") from e
+
     def _decode_all(self, tokens: list[int], special_token_policy: SpecialTokenPolicy) -> list[str]:
-        if len(tokens) == 0:
+        n = len(tokens)
+        if n == 0:
             return []
 
         n_special = self._num_special_tokens
-        # Lump special and non-special tokens together to minimize calls to decode
+        # Peel leading and trailing special tokens (common BOS/EOS wrapper) before checking
+        # whether the interior is entirely regular via C-speed min().
+        left = 0
+        right = n
+        while left < right and tokens[left] < n_special:
+            left += 1
+        while right > left and tokens[right - 1] < n_special:
+            right -= 1
+
+        if left == right:
+            return self._decode_special_tokens(group_tokens=list(tokens), special_token_policy=special_token_policy)
+
         decoded: list[str] = []
-        for is_special, group in groupby(tokens, lambda t: t < n_special):
-            if is_special:
-                group_tokens = list(group)
-                min_token = min(group_tokens)
-                if min_token < 0:
-                    raise ValueError(f"Token ID must be in [0, {self._vocab_size}), got {min_token}")
-                if special_token_policy == SpecialTokenPolicy.RAISE:
-                    raise ValueError(
-                        f"Decoding `tokens` that contain special tokens ({group_tokens}) is not allowed. \n"
-                        "Either make sure `tokens` do not include any special tokens or, "
-                        "if you want to decode `tokens` that includes special tokens, "
-                        "pass `special_token_policy=SpecialTokenPolicy.IGNORE` or `SpecialTokenPolicy.KEEP` "
-                        "to `decode`: \n"
-                        "```\nfrom mistral_common.tokens.tokenizers.base import SpecialTokenPolicy"
-                        "\n\ntokenizer.decode(tokens, special_token_policy=SpecialTokenPolicy.IGNORE)"
-                        "  # or SpecialTokenPolicy.KEEP"
-                        "\n```"
-                    )
-                elif special_token_policy == SpecialTokenPolicy.KEEP:
-                    decoded.extend(self._all_special_tokens[t]["token_str"] for t in group_tokens)
-                elif special_token_policy == SpecialTokenPolicy.IGNORE:
-                    continue
-                # TODO: Could use "tokens_str" from vocab.json
-                # but need to handle null cases.
-            else:
-                regular_tokens = [t - n_special for t in group]
-                try:
-                    decoded.append(self._model.decode(regular_tokens))
-                except (KeyError, OverflowError) as e:
-                    bad_token = next(
-                        (t + n_special for t in regular_tokens if t + n_special >= self._vocab_size),
-                        None,
-                    )
-                    if bad_token is None:
-                        raise
-                    raise ValueError(f"Token ID must be in [0, {self._vocab_size}), got {bad_token}") from e
+        if left > 0:
+            decoded.extend(
+                self._decode_special_tokens(group_tokens=list(tokens[:left]), special_token_policy=special_token_policy)
+            )
+
+        interior = tokens if (left == 0 and right == n) else tokens[left:right]
+        if min(interior) >= n_special:
+            decoded.append(self._decode_regular_tokens(tokens=interior))
+        else:
+            # Both ends of [left, right) are regular tokens, so the final run is always regular.
+            run_start = left
+            in_special = False
+            for i in range(left, right):
+                is_special = tokens[i] < n_special
+                if is_special != in_special:
+                    if in_special:
+                        decoded.extend(
+                            self._decode_special_tokens(
+                                group_tokens=list(tokens[run_start:i]), special_token_policy=special_token_policy
+                            )
+                        )
+                    else:
+                        decoded.append(self._decode_regular_tokens(tokens=tokens[run_start:i]))
+                    run_start = i
+                    in_special = is_special
+            decoded.append(self._decode_regular_tokens(tokens=tokens[run_start:right]))
+
+        if right < n:
+            decoded.extend(
+                self._decode_special_tokens(
+                    group_tokens=list(tokens[right:]), special_token_policy=special_token_policy
+                )
+            )
         return decoded
 
     def is_byte(self, token_id: int) -> bool:
@@ -615,9 +695,37 @@ class Tekkenizer(Tokenizer):
             ValueError: If `special_token_policy` is invalid, RAISE is set and
                 special tokens are encountered, or any token ID is outside `[0, n_words)`.
         """
-        special_token_policy = SpecialTokenPolicy.validate(special_token_policy)
+        if type(special_token_policy) is not SpecialTokenPolicy:
+            special_token_policy = SpecialTokenPolicy.validate(policy=special_token_policy)
 
-        return "".join(self._decode_all(tokens, special_token_policy=special_token_policy))
+        n = len(tokens)
+        if n == 0:
+            return ""
+        if n == 1:
+            token_id = tokens[0]
+            n_special = self._num_special_tokens
+            if token_id < n_special:
+                if token_id < 0:
+                    raise ValueError(f"Token ID must be in [0, {self._vocab_size}), got {token_id}")
+                if special_token_policy is SpecialTokenPolicy.IGNORE:
+                    return ""
+                elif special_token_policy is SpecialTokenPolicy.KEEP:
+                    # Coerce StrEnum members (from DEPRECATED_SPECIAL_TOKENS) to plain str, matching "".join.
+                    return str(self._all_special_tokens[token_id]["token_str"])
+                elif special_token_policy is SpecialTokenPolicy.RAISE:
+                    _raise_special_token_error(group_tokens=[token_id])
+                else:
+                    assert_never(special_token_policy)
+            try:
+                return self._model.decode_single_token_bytes(token=token_id - n_special).decode(
+                    encoding="utf-8", errors="replace"
+                )
+            except (KeyError, OverflowError) as e:
+                if token_id >= self._vocab_size:
+                    raise ValueError(f"Token ID must be in [0, {self._vocab_size}), got {token_id}") from e
+                raise
+
+        return "".join(self._decode_all(tokens=tokens, special_token_policy=special_token_policy))
 
     def id_to_piece(self, token_id: int) -> str:
         r"""Convert a token ID to its string representation.

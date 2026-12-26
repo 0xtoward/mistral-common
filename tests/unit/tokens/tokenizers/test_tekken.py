@@ -989,3 +989,58 @@ def test_id_to_byte_piece_rejects_out_of_range_token_ids(
     expected_msg = re.escape(f"Token ID must be in [0, {tekkenizer.n_words}), got {token_id}")
     with pytest.raises(ValueError, match=expected_msg):
         tekkenizer.id_to_byte_piece(token_id=token_id, special_token_policy=policy)
+
+
+@pytest.mark.parametrize(
+    argnames="tokens, expected_ignore, expected_keep",
+    argvalues=[
+        pytest.param([276], "hello", "hello", id="single-regular"),
+        pytest.param([20 + 0x80], "\ufffd", "\ufffd", id="single-invalid-utf8-byte"),
+        pytest.param([1], "", "<s>", id="single-special"),
+        pytest.param([1, 2], "", "<s></s>", id="all-specials"),
+        pytest.param([276, 277], "helloworld", "helloworld", id="all-regular"),
+        pytest.param([1, 276, 277, 2], "helloworld", "<s>helloworld</s>", id="bos-regular-eos"),
+        pytest.param([1, 3, 276, 4, 277, 2], "helloworld", "<s>[INST]hello[/INST]world</s>", id="interleaved-specials"),
+        pytest.param([276, 3, 4, 277], "helloworld", "hello[INST][/INST]world", id="consecutive-interior-specials"),
+    ],
+)
+def test_decode_handles_single_boundary_and_mixed_special_runs(
+    tekkenizer: Tekkenizer,
+    tokens: list[int],
+    expected_ignore: str,
+    expected_keep: str,
+) -> None:
+    r"""Decode single-token, boundary-wrapped, and interleaved sequences across all policies."""
+    decoded_ignore = tekkenizer.decode(tokens=tokens, special_token_policy=SpecialTokenPolicy.IGNORE)
+    decoded_keep = tekkenizer.decode(tokens=tokens, special_token_policy=SpecialTokenPolicy.KEEP)
+
+    assert decoded_ignore == expected_ignore
+    assert decoded_keep == expected_keep
+    assert type(decoded_ignore) is str
+    assert type(decoded_keep) is str
+    has_special = any(t < tekkenizer.num_special_tokens for t in tokens)
+    if has_special:
+        with pytest.raises(expected_exception=ValueError, match="Decoding `tokens` that contain special tokens"):
+            tekkenizer.decode(tokens=tokens, special_token_policy=SpecialTokenPolicy.RAISE)
+    else:
+        assert tekkenizer.decode(tokens=tokens, special_token_policy=SpecialTokenPolicy.RAISE) == expected_ignore
+
+
+@pytest.mark.parametrize(
+    argnames="tokens, expected_match",
+    argvalues=[
+        pytest.param([1, -1, 276], r"Token ID must be in \[0, 278\), got -1", id="leading-special-with-neg"),
+        pytest.param([276, 1, -1, 277], r"Token ID must be in \[0, 278\), got -1", id="interior-special-with-neg"),
+        pytest.param([276, 1, -1], r"Token ID must be in \[0, 278\), got -1", id="trailing-special-with-neg"),
+        pytest.param([1, 276, -1], r"contain special tokens \(\[1\]\)", id="leading-special-before-trailing-neg"),
+        pytest.param([276, 3, 4, 277], r"contain special tokens \(\[3, 4\]\)", id="interior-special-group"),
+    ],
+)
+def test_decode_raise_and_negative_error_precedence(
+    tekkenizer: Tekkenizer,
+    tokens: list[int],
+    expected_match: str,
+) -> None:
+    r"""Preserve exact negative-ID vs RAISE-group error precedence across all decode paths."""
+    with pytest.raises(expected_exception=ValueError, match=expected_match):
+        tekkenizer.decode(tokens=tokens, special_token_policy=SpecialTokenPolicy.RAISE)
