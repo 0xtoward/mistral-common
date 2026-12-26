@@ -1,5 +1,6 @@
 r"""Direct formatting tests for both bundled v3 instruct backends."""
 
+import base64
 import json
 from collections.abc import Callable
 from functools import partial
@@ -8,6 +9,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from mistral_common.protocol.fim.request import FIMRequest
 from mistral_common.protocol.instruct.chunk import ContentChunk, ImageChunk, ImageURL, ImageURLChunk, TextChunk
 from mistral_common.protocol.instruct.messages import (
     AssistantMessage,
@@ -17,9 +19,17 @@ from mistral_common.protocol.instruct.messages import (
 )
 from mistral_common.protocol.instruct.request import InstructRequest
 from mistral_common.protocol.instruct.tool_calls import Function, FunctionCall, Tool, ToolCall
-from mistral_common.tokens.tokenizers.base import InstructTokenizer, MediaEncodingPolicy, Tokenized
+from mistral_common.tokens.tokenizers.base import (
+    InstructTokenizer,
+    MediaEncodingPolicy,
+    SpecialTokens,
+    Tokenized,
+    TokenizerVersion,
+)
 from mistral_common.tokens.tokenizers.image import DATASET_MEAN, DATASET_STD
+from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV3
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+from mistral_common.tokens.tokenizers.tekken import Tekkenizer, TokenInfo
 from tests.unit.tokens.tokenizers.instruct.request_builders import (
     build_arbitrary_tool_call_id_request,
     build_assistant_tool_calls_request,
@@ -46,6 +56,7 @@ from tests.unit.tokens.tokenizers.instruct.request_builders import (
     build_user_image_url_request,
 )
 from tests.utils.json import is_unloadable_json
+from tests.utils.special_tokens import get_special_tokens, quick_vocab
 from tests.utils.tokenized import assert_tokenized_equal, decode_keep
 
 # fmt: off
@@ -1333,3 +1344,81 @@ def test_encode_instruct_image_placeholder_skips_encoder_and_preserves_ordering(
     assert decode_keep(tokenizer=tekken_mm_tokenizer, tokenized=tokenized) == (
         "<s>[INST][IMG]a[/INST]b</s>[INST][IMG]c[IMG][/INST]"
     )
+
+
+@pytest.mark.parametrize(
+    argnames="suffix",
+    argvalues=[
+        pytest.param("(arg)", id="leading-paren"),
+        pytest.param(".strip()", id="leading-dot"),
+        pytest.param("'s", id="leading-apostrophe"),
+        pytest.param("_value", id="leading-underscore"),
+    ],
+)
+def test_encode_fim_tekken_suffix_matches_direct_encode(
+    tekken_tokenizer: InstructTokenizer,
+    suffix: str,
+) -> None:
+    r"""Encode Tekken FIM suffixes directly without SentencePiece's sentinel-prefix workaround."""
+    prompt = "def f"
+    inner = tekken_tokenizer.tokenizer
+    expected_tokens = [
+        inner.bos_id,
+        inner.get_special_token(s=SpecialTokens.suffix.value),
+        *inner.encode(s=suffix, bos=False, eos=False),
+        inner.get_special_token(s=SpecialTokens.prefix.value),
+        *inner.encode(s=prompt, bos=False, eos=False),
+    ]
+
+    tokenized = tekken_tokenizer.encode_fim(request=FIMRequest(prompt=prompt, suffix=suffix))
+
+    assert tokenized.tokens == expected_tokens
+    assert decode_keep(tokenizer=tekken_tokenizer, tokenized=tokenized) == f"<s>[SUFFIX]{suffix}[PREFIX]{prompt}"
+
+
+@pytest.mark.parametrize(
+    argnames="extra_merges, expected_sentinel_len",
+    argvalues=[
+        pytest.param((), 3, id="three-token-sentinel"),
+        pytest.param((b"\xe2\x98", b"\xe2\x98\xba"), 1, id="single-token-sentinel"),
+    ],
+)
+def test_encode_fim_tekken_preserves_suffix_regardless_of_sentinel_token_count(
+    extra_merges: tuple[bytes, ...],
+    expected_sentinel_len: int,
+) -> None:
+    r"""Preserve Tekken FIM suffix tokens even when the SPM sentinel does not encode to 2 tokens."""
+    vocab = quick_vocab()
+    for token_bytes in extra_merges:
+        vocab.append(
+            TokenInfo(
+                rank=len(vocab),
+                token_bytes=base64.b64encode(s=token_bytes).decode(),
+                token_str=token_bytes.decode(encoding="utf-8", errors="replace"),
+            )
+        )
+    num_special_tokens = 100
+    tekken = Tekkenizer(
+        vocab=vocab,
+        special_tokens=get_special_tokens(tokenizer_version=TokenizerVersion.v3),
+        pattern=r".+",
+        vocab_size=len(vocab) + num_special_tokens,
+        num_special_tokens=num_special_tokens,
+        version=TokenizerVersion.v3,
+    )
+    assert len(tekken.encode(s="☺", bos=False, eos=False)) == expected_sentinel_len
+    instruct_tokenizer: InstructTokenizer = InstructTokenizerV3(tokenizer=tekken)
+    prompt = "def f("
+    suffix = "return a + b"
+    expected_tokens = [
+        tekken.bos_id,
+        tekken.get_special_token(s=SpecialTokens.suffix.value),
+        *tekken.encode(s=suffix, bos=False, eos=False),
+        tekken.get_special_token(s=SpecialTokens.prefix.value),
+        *tekken.encode(s=prompt, bos=False, eos=False),
+    ]
+
+    tokenized = instruct_tokenizer.encode_fim(request=FIMRequest(prompt=prompt, suffix=suffix))
+
+    assert tokenized.tokens == expected_tokens
+    assert decode_keep(tokenizer=instruct_tokenizer, tokenized=tokenized) == f"<s>[SUFFIX]{suffix}[PREFIX]{prompt}"

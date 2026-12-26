@@ -44,6 +44,7 @@ from mistral_common.tokens.tokenizers.base import (
     UserMessagePosition,
 )
 from mistral_common.tokens.tokenizers.image import ImageEncoder
+from mistral_common.tokens.tokenizers.sentencepiece import is_sentencepiece_tokenizer
 from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 
 
@@ -716,9 +717,20 @@ class InstructTokenizerV2(InstructTokenizerV1, Generic[InstructRequestType, FIMR
         return curr_tokens
 
     def _encode_infilling(self, text: str) -> list[int]:
-        r"""Remove prefix space in the case of SentencePieceTokenizers."""
+        r"""Encode FIM suffix text, stripping SentencePiece's dummy prefix space.
 
-        return self.tokenizer.encode("☺" + text, bos=False, eos=False)[2:]
+        Args:
+            text: The FIM suffix text to encode.
+
+        Returns:
+            The encoded token IDs without a spurious leading space.
+        """
+        if is_sentencepiece_tokenizer(tokenizer=self.tokenizer):
+            # SentencePiece prepends a dummy space (▁) to every encoded string;
+            # ☺ absorbs it so dropping [▁, ☺] leaves text without a prefix space.
+            return self.tokenizer.encode(s="☺" + text, bos=False, eos=False)[2:]
+        else:
+            return self.tokenizer.encode(s=text, bos=False, eos=False)
 
     def encode_fim(self, request: FIMRequest) -> Tokenized:
         r"""Encode a FIM request.
