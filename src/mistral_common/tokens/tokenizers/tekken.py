@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+from collections.abc import KeysView
 from functools import cached_property
 from itertools import groupby
 from pathlib import Path
@@ -451,10 +452,24 @@ class Tekkenizer(Tokenizer):
         r"""The unknown token ID."""
         return self.get_special_token("<unk>")
 
-    # Decoding every token id takes about half of a load, and only `vocab()` reads the result.
+    def regular_vocab_bytes(self) -> KeysView[bytes]:
+        r"""Return regular token byte sequences in token-ID order.
+
+        Returns:
+            A view of non-special token byte sequences ordered by rank.
+        """
+        return self._tekken_token2id_nospecial.keys()
+
+    # Decoding every token id takes about half of a load, and only vocab() reads the result.
     @cached_property
     def _vocab(self) -> list[str]:
-        return [self.id_to_piece(i) for i in range(self.n_words)]
+        return [
+            *(token["token_str"] for token in self._all_special_tokens),
+            *(
+                token_bytes.decode(encoding="utf-8", errors="replace")
+                for token_bytes in self._tekken_token2id_nospecial
+            ),
+        ]
 
     def vocab(self) -> list[str]:
         r"""Get all tokens in the vocabulary as strings.

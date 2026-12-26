@@ -6,7 +6,10 @@ module level; every former loop input is an independently named parametrize
 row.
 """
 
+import copy
+import pickle
 import re
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import llguidance as llg
@@ -161,6 +164,44 @@ class TestMistralLLGTokenizer:
         )
         with pytest.raises(ValueError, match="Duplicate special token"):
             MistralLLGTokenizer(tekkenizer)
+
+    def test_init_matches_regular_byte_pieces_on_truncated_vocab(self) -> None:
+        r"""Populate regular token bytes in rank order for a truncated Tekkenizer."""
+        truncated = Tekkenizer(
+            vocab=quick_vocab(extra_toks=[b"de", b"he", b"llo", b"unused"]),
+            special_tokens=get_special_tokens(tokenizer_version=TokenizerVersion.v7),
+            pattern=r".+",
+            vocab_size=259 + _NUM_SPECIAL_TOKENS,
+            num_special_tokens=_NUM_SPECIAL_TOKENS,
+            version=TokenizerVersion.v7,
+        )
+        expected_regular = [
+            truncated.id_to_byte_piece(token_id=i, special_token_policy=SpecialTokenPolicy.RAISE)
+            for i in range(truncated.num_special_tokens, truncated.n_words)
+        ]
+
+        llg_tok = MistralLLGTokenizer(tokenizer=truncated)
+
+        assert len(llg_tok.tokens) == truncated.n_words
+        assert llg_tok.tokens[truncated.num_special_tokens :] == expected_regular
+
+    @pytest.mark.parametrize(
+        argnames="round_trip",
+        argvalues=[
+            pytest.param(lambda t: pickle.loads(pickle.dumps(t)), id="pickle"),
+            pytest.param(copy.deepcopy, id="deepcopy"),
+        ],
+    )
+    def test_init_preserves_token_order_after_tekkenizer_copy(
+        self, round_trip: Callable[[Tekkenizer], Tekkenizer]
+    ) -> None:
+        r"""Preserve exact regular-token byte ordering after pickling or copying a Tekkenizer."""
+        copied = round_trip(TEKKENIZER)
+
+        llg_copied = MistralLLGTokenizer(tokenizer=copied)
+
+        assert llg_copied.tokens == LLG_TOKENIZER.tokens
+        assert llg_copied.special_token_ids == LLG_TOKENIZER.special_token_ids
 
     def test_init_rejects_inconsistent_special_token_count(self) -> None:
         # A Tekkenizer built by its constructor always has at least `num_special_tokens` words,

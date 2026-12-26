@@ -1,12 +1,16 @@
 import re
 
 from mistral_common.imports import assert_llguidance_installed, is_llguidance_installed
-from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy, Tokenizer
+from mistral_common.tokens.tokenizers.base import Tokenizer
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 from mistral_common.tokens.tokenizers.tekken import is_tekkenizer
 
 if is_llguidance_installed():
     import llguidance as llg
+
+
+_BRACKETED_SPECIAL_TOKEN_RE = re.compile(pattern=r"\[(.*)\]")
+_ANGLE_SPECIAL_TOKEN_RE = re.compile(pattern=r"<.*>")
 
 
 class MistralLLGTokenizer:
@@ -66,32 +70,32 @@ class MistralLLGTokenizer:
         self._special_token_ids: list[int] = []
 
         seen_special_tokens: set[str] = set()
-        for i in range(self._tokenizer.n_words):
+        # Cap at n_words so an inconsistent tokenizer still triggers the count check below.
+        special_count = min(self._tokenizer.n_words, self._tokenizer.num_special_tokens)
+        for i in range(special_count):
             # Convert square brackets to angle brackets for special tokens,
             # since llg only recognizes the latter.
-            if i < self._tokenizer.num_special_tokens:
-                token_rep = self._tokenizer.id_to_piece(i)
-                if match := re.fullmatch(r"\[(.*)\]", token_rep):
-                    token_rep_llg = f"<{match.group(1)}>"
-                else:
-                    token_rep_llg = token_rep
-
-                if not re.fullmatch(r"<.*>", token_rep_llg):
-                    raise ValueError(f"Invalid special token: {token_rep_llg} ({token_rep})")
-                if token_rep_llg in seen_special_tokens:
-                    raise ValueError(f"Duplicate special token: {token_rep_llg} (already seen: {seen_special_tokens})")
-                seen_special_tokens.add(token_rep_llg)
-                self._special_token_ids.append(i)
-                self._tokens.append(token_rep_llg.encode("utf-8"))
+            token_rep = self._tokenizer.id_to_piece(token_id=i)
+            if match := _BRACKETED_SPECIAL_TOKEN_RE.fullmatch(string=token_rep):
+                token_rep_llg = f"<{match.group(1)}>"
             else:
-                token_bytes = self._tokenizer.id_to_byte_piece(i, SpecialTokenPolicy.RAISE)
-                self._tokens.append(token_bytes)
+                token_rep_llg = token_rep
+
+            if not _ANGLE_SPECIAL_TOKEN_RE.fullmatch(string=token_rep_llg):
+                raise ValueError(f"Invalid special token: {token_rep_llg} ({token_rep})")
+            if token_rep_llg in seen_special_tokens:
+                raise ValueError(f"Duplicate special token: {token_rep_llg} (already seen: {seen_special_tokens})")
+            seen_special_tokens.add(token_rep_llg)
+            self._special_token_ids.append(i)
+            self._tokens.append(token_rep_llg.encode(encoding="utf-8"))
 
         if len(self._special_token_ids) != self._tokenizer.num_special_tokens:
             raise ValueError(
                 f"Expected {self._tokenizer.num_special_tokens} special tokens, but found "
                 f"{len(self._special_token_ids)}"
             )
+
+        self._tokens.extend(self._tokenizer.regular_vocab_bytes())
 
     def __call__(self, s: str) -> list[int]:
         r"""Tokenizes a string into token ids.

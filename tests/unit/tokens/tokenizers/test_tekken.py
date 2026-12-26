@@ -614,6 +614,23 @@ def test_id_to_piece_rejects_out_of_range_token_id(tekkenizer: Tekkenizer, offse
         tekkenizer.id_to_piece(token_id=tekkenizer.n_words + offset)
 
 
+def test_regular_vocab_bytes_and_vocab_match_piece_helpers_on_truncated_vocab() -> None:
+    r"""Expose regular token bytes in rank order and match per-ID helpers after vocab truncation."""
+    vocab = quick_vocab(extra_toks=[b"hello", "café".encode(), "🦊".encode(), b"unused"])
+    tokenizer = build_tekkenizer_with_vocab(vocab=vocab, vocab_size=259 + 20)
+    expected_pieces = [tokenizer.id_to_piece(token_id=i) for i in range(tokenizer.n_words)]
+    expected_bytes = [
+        tokenizer.id_to_byte_piece(token_id=i, special_token_policy=SpecialTokenPolicy.RAISE)
+        for i in range(tokenizer.num_special_tokens, tokenizer.n_words)
+    ]
+
+    regular_bytes = list(tokenizer.regular_vocab_bytes())
+    pieces = tokenizer.vocab()
+
+    assert regular_bytes == expected_bytes
+    assert pieces == expected_pieces
+
+
 def test_vocab_is_built_on_first_use() -> None:
     # A full-size vocabulary, so that the concurrent first calls below overlap.
     tokenizer = Tekkenizer.from_file(path=Path(mistral_common.__file__).parent / "data" / "tekken_240911.json")
